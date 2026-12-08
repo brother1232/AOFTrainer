@@ -84,10 +84,9 @@ final class PiPOverlay: NSObject,
                 NSLog("AOF PiP: 已激活")
                 return
             }
-            NSLog("AOF PiP: 尝试启动 %ld, layer=%@, ready=%d",
-                  remaining, String(describing: self.displayLayer.status),
-                  self.displayLayer.isReadyForDisplay ? 1 : 0)
+            NSLog("AOF PiP: 尝试启动 %ld", remaining)
             c.startPictureInPicture()
+
             if remaining > 1 {
                 self.scheduleStart(after: 1.0, remaining: remaining - 1)
             }
