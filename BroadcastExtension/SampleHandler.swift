@@ -44,11 +44,11 @@ class SampleHandler: RPBroadcastSampleHandler, EngineSink {
         pip.start()
         writeState(running: true)
 
-        // 诊断标记：扩展一启动就写剪贴板
+        // 诊断标记：扩展一启动就写剪贴板，用于确认扩展是否被系统唤醒，
+        // 以及 rank 模板是否成功载入。templates=0 说明模板没打进包。
+        // 录屏开始后立即切到备忘录长按粘贴即可看到。
         UIPasteboard.general.string = String(
             format: "AOF-START-OK templates=%d", rec.templateCount)
-    }
-
     }
 
     override func broadcastFinished() {
