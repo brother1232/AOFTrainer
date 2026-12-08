@@ -20,6 +20,12 @@ final class PiPOverlay: NSObject,
     private var wantVisible = false
     private var lastRender = 0.0
 
+    // 修复：喂给 PiP 的帧，PTS 必须落在 playbackDelegate 给出的 timeRange 内。
+    // 旧代码用 CMClockGetTime(host) 的绝对时间（几万秒），远超 timeRange，
+    // layer 一直不可用，画中画就起不来。改成从 0 开始递增的相对时间。
+    private var pts: CMTime = .zero
+    private let timescale: Int32 = 600
+
     private let W = 480
     private let H = 270
 
@@ -27,12 +33,18 @@ final class PiPOverlay: NSObject,
 
     func start() {
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
-            NSLog("AOF: PiP 不支持")
+            NSLog("AOF PiP: 设备不支持画中画")
             return
         }
+        // 音频会话必须在创建 AVPictureInPictureController 之前激活
         let audio = AVAudioSession.sharedInstance()
-        try? audio.setCategory(.playback, mode: .moviePlayback, options: [])
-        try? audio.setActive(true)
+        do {
+            try audio.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+            try audio.setActive(true)
+            NSLog("AOF PiP: 音频会话已激活")
+        } catch {
+            NSLog("AOF PiP: 音频会话失败 %@", error.localizedDescription)
+        }
 
         displayLayer.frame = CGRect(x: 0, y: 0, width: W, height: H)
         displayLayer.videoGravity = .resize
@@ -48,21 +60,38 @@ final class PiPOverlay: NSObject,
         c.canStartPictureInPictureAutomaticallyFromInline = true
         pip = c
         wantVisible = true
+        pts = .zero
 
-        render(pos: "AOF 助手", hand: "正在等待牌局…",
-               action: "·", detail: "打开 WePoker 开始游戏", worst: "",
-               jam: false, force: true)
-
-        // 扩展里 layer 没有父视图，需要先有一帧再启动
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            self?.tryStart()
+        // 修复：画中画要求 layer 里先有可显示的内容才能启动。
+        // render 是异步的，这里到主线程同步画两帧，确保 enqueue 完成再启动。
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.drawNow(pos: "AOF 助手", hand: "正在等待牌局…",
+                         action: "·", detail: "打开 WePoker 开始游戏", worst: "",
+                         jam: false)
+            self.drawNow(pos: "AOF 助手", hand: "正在等待牌局…",
+                         action: "·", detail: "打开 WePoker 开始游戏", worst: "",
+                         jam: false)
+            // 修复：系统有时要等几帧才认可 layer，分级重试，最多约 6 秒。
+            self.scheduleStart(after: 0.4, remaining: 6)
         }
     }
 
-    private func tryStart() {
-        guard wantVisible, let c = pip else { return }
-        if c.isPictureInPictureActive { return }
-        c.startPictureInPicture()
+    private func scheduleStart(after delay: Double, remaining: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, self.wantVisible, let c = self.pip else { return }
+            if c.isPictureInPictureActive {
+                NSLog("AOF PiP: 已激活")
+                return
+            }
+            NSLog("AOF PiP: 尝试启动 %ld, layer=%@, ready=%d",
+                  remaining, String(describing: self.displayLayer.status),
+                  self.displayLayer.isReadyForDisplay ? 1 : 0)
+            c.startPictureInPicture()
+            if remaining > 1 {
+                self.scheduleStart(after: 1.0, remaining: remaining - 1)
+            }
+        }
     }
 
     private func makePool() {
@@ -72,7 +101,8 @@ final class PiPOverlay: NSObject,
             kCVPixelBufferHeightKey as String: H,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
         ]
-        CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &pool)
+        let st = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &pool)
+        NSLog("AOF PiP: pixel pool %ld", st)
     }
 
     // MARK: - 画一帧
@@ -174,25 +204,36 @@ final class PiPOverlay: NSObject,
 
     private func enqueue(_ pb: CVPixelBuffer) {
         var fmt: CMVideoFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
-                                                     imageBuffer: pb,
-                                                     formatDescriptionOut: &fmt)
-        guard let f = fmt else { return }
+        let fst = CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pb,
+            formatDescriptionOut: &fmt)
+        guard fst == noErr, let f = fmt else {
+            NSLog("AOF PiP: 格式描述失败 %ld", fst)
+            return
+        }
 
+        let dur = CMTime(value: 60, timescale: timescale)   // 0.1 秒
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 10),
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            duration: dur,
+            presentationTimeStamp: pts,
             decodeTimeStamp: .invalid)
+        pts = pts + dur
 
         var sb: CMSampleBuffer?
-        CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault,
-                                                 imageBuffer: pb,
-                                                 formatDescription: f,
-                                                 sampleTiming: &timing,
-                                                 sampleBufferOut: &sb)
-        guard let s = sb else { return }
+        let sst = CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pb,
+            formatDescription: f,
+            sampleTiming: &timing,
+            sampleBufferOut: &sb)
+        guard sst == noErr, let s = sb else {
+            NSLog("AOF PiP: 组装帧失败 %ld", sst)
+            return
+        }
         if displayLayer.status == .failed {
             displayLayer.flush()
+            pts = .zero
         }
         displayLayer.enqueue(s)
     }
@@ -200,7 +241,8 @@ final class PiPOverlay: NSObject,
     // MARK: - AVPictureInPictureSampleBufferPlaybackDelegate
 
     func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange {
-        return CMTimeRange(start: .zero, duration: CMTime(seconds: 3600, preferredTimescale: 600))
+        return CMTimeRange(start: .zero,
+                           duration: CMTime(seconds: 86400, preferredTimescale: timescale))
     }
 
     func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool {
@@ -224,21 +266,17 @@ final class PiPOverlay: NSObject,
     // MARK: - AVPictureInPictureControllerDelegate
 
     func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) {
-        NSLog("AOF: PiP 已启动")
+        NSLog("AOF PiP: 已启动")
     }
 
     func pictureInPictureController(_ c: AVPictureInPictureController,
                                     failedToStartPictureInPictureWithError error: Error) {
-        NSLog("AOF: PiP 启动失败 %@", error.localizedDescription)
+        NSLog("AOF PiP: 启动失败 %@", error.localizedDescription)
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
-        // 用户手动关掉就不再骚扰；系统中断导致的尝试恢复
-        if wantVisible && playing {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                self?.tryStart()
-            }
-        }
+        // 用户手动关掉就尊重用户，不再自动弹回来。
+        NSLog("AOF PiP: 已停止")
     }
 
     func stop() {
