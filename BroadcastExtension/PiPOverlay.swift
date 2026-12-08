@@ -176,7 +176,6 @@ final class PiPOverlay: NSObject,
         var fmt: CMVideoFormatDescription?
         CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
                                                      imageBuffer: pb,
-                                                     constraints: nil,
                                                      formatDescriptionOut: &fmt)
         guard let f = fmt else { return }
 
