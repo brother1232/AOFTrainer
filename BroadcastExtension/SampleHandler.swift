@@ -43,6 +43,12 @@ class SampleHandler: RPBroadcastSampleHandler, EngineSink {
         engine = Engine(sink: self)
         pip.start()
         writeState(running: true)
+
+        // 诊断标记：扩展一启动就写剪贴板
+        UIPasteboard.general.string = String(
+            format: "AOF-START-OK templates=%d", rec.templateCount)
+    }
+
     }
 
     override func broadcastFinished() {
